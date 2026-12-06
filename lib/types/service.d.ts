@@ -196,6 +196,20 @@ export interface TurnUsageStats {
             name: string;
             count: number;
         }[];
+        /**
+         * 本步生效请求头的指纹（config / tools 各取 sha1 前 12 位）以及最近一条 system message 的指纹。
+         * 客户端比较相邻两步：config 变 → 模型/模式变更，tools 变 → 工具改动，system 变 → 上下文注入。
+         */
+        header?: {
+            config: string;
+            tools: string;
+            system?: string;
+        };
+        /** 本步的 token 分桶（客户端据此标「缓存未命中」、按 token 归因）。 */
+        uncachedInputTokens?: number;
+        cacheReadTokens?: number;
+        cacheWriteTokens?: number;
+        outputTokens?: number;
         cost: number;
     }[];
 }

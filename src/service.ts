@@ -24,7 +24,38 @@ import { fetchPricing, isPeakHour, type PricingSnapshot } from './pricing.ts'
 /** 提问类工具（等人回答）的名字匹配：其时长单列，不并入工具调用用时。 */
 const ASK_TOOL_PATTERN = /ask|question/i
 
+/**
+ * 稳定 JSON（对象键排序、数组保序）。请求头由 DSH 的 `canonicalHeader()` 生成，
+ * 键顺序本来稳定；这里再排一次序，避免不同构建/事件之间对象字面量顺序不同导致误判。
+ */
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null'
+  if (Array.isArray(value)) return '[' + value.map(stableJson).join(',') + ']'
+  const record = value as Record<string, unknown>
+  return '{' + Object.keys(record).sort().map((key) => JSON.stringify(key) + ':' + stableJson(record[key])).join(',') + '}'
+}
+
+/** 12 位稳定哈希（sha1 前缀）：请求头 / system message 的内容指纹。 */
+function hashValue(value: unknown): string {
+  return createHash('sha1').update(stableJson(value)).digest('hex').slice(0, 12)
+}
+
+/**
+ * 请求头指纹。DSH 的 `request/header` 只含 config（提供方/模型/推理强度/适配器默认值）
+ * 与 tools（工具表），**不含提示词**，所以这里只区分「模型/模式变更」和「工具改动」；
+ * 提示词（`system/message` 的内容）由调用方另行哈希，两类指纹一起下发。
+ */
+function headerFingerprint(header: unknown): { config: string; tools: string } | undefined {
+  if (header === null || typeof header !== 'object') return undefined
+  const record = header as { config?: unknown; adapterDefaults?: unknown; tools?: unknown }
+  return {
+    config: hashValue({ config: record.config ?? null, adapterDefaults: record.adapterDefaults ?? null }),
+    tools: hashValue(record.tools ?? []),
+  }
+}
+
 import { readdirSync, statSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 
 /** 模型显示名目录的缓存时长（毫秒）。 */
 const MODEL_NAMES_TTL_MS = 300_000
@@ -315,6 +346,11 @@ export interface TurnUsageStats {
     tools: { name: string; count: number }[]
     /** run_code 里实际执行的工具（pwsh / read / edit / grep / …）及其次数。 */
     subTools?: { name: string; count: number }[]
+    /**
+     * 本步生效请求头的指纹（config / tools 各取 sha1 前 12 位）以及最近一条 system message 的指纹。
+     * 客户端比较相邻两步：config 变 → 模型/模式变更，tools 变 → 工具改动，system 变 → 上下文注入。
+     */
+    header?: { config: string; tools: string; system?: string }
     /** 本步的 token 分桶（客户端据此标「缓存未命中」、按 token 归因）。 */
     uncachedInputTokens?: number
     cacheReadTokens?: number
@@ -571,6 +607,11 @@ export class BalanceService {
     // 每轮实际使用的模型：request/header 事件本身不带 turn/step 坐标，
     // 因此归入折叠到该事件时仍处于打开状态的那一轮。
     const modelByTurn = new Map<number, string>()
+    /** 每轮每步生效的请求头指纹：step/end 时快照，客户端用来区分模型/模式变更与工具改动。 */
+    const headerByTurnStep = new Map<number, Map<number, { config: string; tools: string; system?: string }>>()
+    let currentHeader: { config: string; tools: string } | undefined
+    /** 最近一条 system message 的内容指纹：变了就是「上下文注入 / 系统提示词改写」。 */
+    let currentSystem: string | undefined
     /** 每轮的助手消息 id 列表（轮次从 DOM/节点都拿不到时的反查依据）。 */
     const messageIdsByTurn = new Map<number, string[]>()
     let lastTurn = 0
@@ -592,7 +633,7 @@ export class BalanceService {
     // approval/* are declaration-merged extension events, so visit the log
     // through a wide shape instead of the closed discriminant union.
     for (const raw of sessionEvents(session)) {
-      const event = raw as { type: string; seq: number; time: number; data?: { turn?: number; step?: number; callId?: string; rootCallId?: string; parentCallId?: string; subCallId?: string; id?: string; name?: string; header?: { config?: { model?: string } }; message?: { source?: { callId?: string }; id?: string }; chunk?: { type?: string; usage?: unknown; text?: unknown; argumentsDelta?: unknown }; usage?: unknown; stream?: unknown } }
+      const event = raw as { type: string; seq: number; time: number; data?: { turn?: number; step?: number; callId?: string; rootCallId?: string; parentCallId?: string; subCallId?: string; id?: string; name?: string; header?: { config?: { model?: string; [key: string]: unknown }; adapterDefaults?: unknown; tools?: unknown }; reason?: string; startsSeries?: boolean; message?: { source?: { callId?: string }; id?: string; content?: unknown }; chunk?: { type?: string; usage?: unknown; text?: unknown; argumentsDelta?: unknown }; usage?: unknown; stream?: unknown } }
       const data = event.data
       if (typeof data?.turn === 'number') lastTurn = data.turn
       const turn: number = typeof data?.turn === 'number' ? data.turn : (openStep?.turn ?? lastTurn)
@@ -683,11 +724,25 @@ export class BalanceService {
         case 'request/header': {
           const headerModel = data?.header?.config?.model
           if (typeof headerModel === 'string' && headerModel.length > 0 && typeof turn === 'number') modelByTurn.set(turn, headerModel)
+          const fingerprint = headerFingerprint(data?.header)
+          if (fingerprint !== undefined) currentHeader = fingerprint
           break
         }
-        case 'step/end':
-          cellFor(turn).steps += 1
+        case 'system/message': {
+          const content = data?.message?.content
+          if (content !== undefined) currentSystem = hashValue(content)
           break
+        }
+        case 'step/end': {
+          cellFor(turn).steps += 1
+          const step = data?.step
+          if (currentHeader !== undefined && typeof step === 'number') {
+            let byStep = headerByTurnStep.get(turn)
+            if (byStep === undefined) { byStep = new Map(); headerByTurnStep.set(turn, byStep) }
+            byStep.set(step, currentSystem === undefined ? currentHeader : { ...currentHeader, system: currentSystem })
+          }
+          break
+        }
         case 'turn/start':
           if (typeof data?.turn === 'number') {
             const cell = cellFor(data.turn)
@@ -727,10 +782,12 @@ export class BalanceService {
             // run_code 内部真正调用的工具（pwsh / read / edit / …），层级上属于本步的工具。
             const subMap = subToolsByTurnStep.get(turn)?.get(step)
             const subTools = subMap === undefined ? [] : [...subMap.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count)
+            const header = headerByTurnStep.get(turn)?.get(step)
             return {
               step,
               tools,
               ...(subTools.length === 0 ? {} : { subTools }),
+              ...(header === undefined ? {} : { header }),
               // 每步 token 分桶：数据本来就在 buckets 里，以前只是没外露。
               uncachedInputTokens: buckets.uncachedInputTokens,
               cacheReadTokens: buckets.cacheReadTokens,

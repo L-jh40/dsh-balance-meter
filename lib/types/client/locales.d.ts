@@ -8,9 +8,9 @@ export declare const NS = "balance";
 export declare const zh: {
     readonly 'balance.total': "余额 {amount} {currency}";
     readonly 'balance.cost': "本会话 {amount} {currency}";
-    readonly 'balance.previous': "上一轮 {amount} {currency}";
+    readonly 'balance.previous': "本轮 {amount} {currency}";
     readonly 'balance.sessionCost': "本会话消耗";
-    readonly 'balance.previousTurn': "上一轮消耗";
+    readonly 'balance.previousTurn': "本轮消耗";
     readonly 'balance.ongoing': "本轮进行中";
     readonly 'balance.balanceLabel': "余额";
     readonly 'balance.times': "LLM {llm} · 工具 {tool} · 等待 {wait}";
@@ -61,9 +61,9 @@ export declare const zh: {
 export declare const en: {
     readonly 'balance.total': "Balance {amount} {currency}";
     readonly 'balance.cost': "This session {amount} {currency}";
-    readonly 'balance.previous': "Previous turn {amount} {currency}";
+    readonly 'balance.previous': "This turn {amount} {currency}";
     readonly 'balance.sessionCost': "This session";
-    readonly 'balance.previousTurn': "Previous turn";
+    readonly 'balance.previousTurn': "This turn";
     readonly 'balance.ongoing': "This turn (running)";
     readonly 'balance.balanceLabel': "Balance";
     readonly 'balance.times': "LLM {llm} · Tools {tool} · Wait {wait}";
